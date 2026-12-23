@@ -19,7 +19,7 @@ Real-time food delivery order dispatch, live tracking (SSE), HMAC-verified payme
 | **M6** | Signed Payment Webhook | ✅ Complete | `POST /api/payments/webhook`, raw-body HMAC-SHA256 (`X-Signature`), replay tolerance, amount check, idempotent `event_id`, safe `payment.failed` handling |
 | **M7** | Grounded AI Support & Delay Classification | ✅ Complete | `POST /api/support/ask`, real DB/tracking tool calls, zero fabricated status/ETA/location, delay reason classification |
 | **G1** | Dispatch Race Integration Tests | ✅ Complete | Simultaneous 2-rider acceptance, simultaneous capacity limit, timeout & re-offer, duplicate job safety |
-| **G2** | Load & Concurrency Simulator | ✅ Complete | `npm run simulate` — **300 orders + 100 moving riders** in `42.12s`, `300/300` assigned, 0 double assignments, 0 over-capacity riders |
+| **G2** | Load & Concurrency Simulator | ✅ Complete | `npm run simulate` — **300 orders + 100 moving riders** in `42.06s`, `300/300` assigned, 0 double assignments, 0 over-capacity riders |
 | **Bonus 1** | Route-based 2-Order Batching | ✅ Complete | Matches orders sharing pickup corridor & delivery heading/proximity for `capacity >= 2` riders |
 | **Bonus 2** | Surge-Aware Assignment | ✅ Complete | Live demand/supply multiplier (`NORMAL`/`MODERATE`/`HIGH`/`CRITICAL`), dynamic search radius, batching boost, `GET /api/dispatch/status` |
 | **Bonus 3** | Rate Limiting | ✅ Complete | Per-IP auth limiter + configurable high-throughput API limiter (`API_RATE_LIMIT_MAX`) |
@@ -163,7 +163,7 @@ You can also create a custom admin with `ADMIN_EMAIL` and `ADMIN_PASSWORD` (12+ 
 | `POST /api/orders/:id/status` | Role-restricted | State transitions (`READY` triggers async BullMQ dispatch) |
 | `GET /api/orders/:id/track` | Owner, Restaurant, Assigned Rider, `ADMIN` | Live SSE tracking stream (`snapshot`, `rider.location`, `order.status`, ETA) |
 | `POST /api/riders/:id/location` | Owning `RIDER`, `ADMIN` | Ingest GPS ping + optional `isAvailable` |
-| `GET /api/riders/:id/offers` | Owning `RIDER`, `ADMIN` | Returns `{ offers: [{ offer_id, order_id, expires_at }] }` |
+| `GET /api/riders/:id/offers` | Owning `RIDER`, `ADMIN` | Returns `{ offers: [{ offer_id, order_id }] }` |
 | `POST /api/riders/:id/offers/:offerId/accept` | Owning `RIDER`, `ADMIN` | Atomically accept offer & assign order |
 | `POST /api/riders/:id/offers/:offerId/reject` | Owning `RIDER`, `ADMIN` | Reject offer & trigger re-dispatch |
 | `POST /api/payments/webhook` | HMAC `X-Signature` | Verify payment webhook (idempotent, replay-protected) |
@@ -219,6 +219,22 @@ Against a running server with `EVAL_HOOK_ENABLED=true`:
 SIM_BASE_URL=http://127.0.0.1:3000 SIM_ORDERS=300 SIM_RIDERS=100 SIM_RIDER_CAPACITY=4 npm run simulate
 ```
 Verifies zero duplicate assignments, zero over-capacity riders, and prints p50/p95/p99 latencies.
+
+### Verified Audit Results (2026-12-24)
+
+Executed against real **PostgreSQL 16 + PostGIS 3.4** and **Redis 7**:
+
+| Check | Result |
+|---|---|
+| `npm run lint -- --max-warnings=0` | Pass (0 errors, 0 warnings) |
+| `npm run typecheck` | Pass |
+| `npm run build` | Pass |
+| `npm run migrate:prod` (run twice) | Pass (idempotent) |
+| `npm run test:unit` | **25 / 25** passed (9 suites) |
+| `npm run test:integration` | **28 / 28** passed (2 files, incl. strict `offer_id`/`order_id` contract) |
+| Simulator (`300` orders, `100` moving riders, capacity `3`) | **42.06s** — `300/300` assigned, `0` duplicates, `0` over-capacity, `100` batched riders |
+| Simulator latencies (ms) | Create p50=`173`/p95=`248`/p99=`268` · Webhook p50=`85`/p95=`104`/p99=`112` · READY p50=`259`/p95=`353`/p99=`367` · Accept p50=`280`/p95=`447`/p99=`531` |
+| `/health`, `/docs`, `/docs/openapi.json` | HTTP `200` (`status: ok`, postgres `up`, redis `up`) |
 
 ---
 

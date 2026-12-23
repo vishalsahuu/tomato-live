@@ -89,7 +89,7 @@ async function readSnapshot(tx: Tx, orderId: string): Promise<TrackingSnapshot |
     const loc = await getRiderLocation(assignment.riderId);
     if (loc) {
       const ageMs = Date.now() - new Date(loc.updatedAt).getTime();
-      if (ageMs <= env.RIDER_OFFLINE_SECONDS * 1000 * 2) {
+      if (ageMs <= env.RIDER_OFFLINE_SECONDS * 1000) {
         riderLocation = loc;
       }
     }

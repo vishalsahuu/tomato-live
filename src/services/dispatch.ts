@@ -51,7 +51,6 @@ export async function listRiderOffers(actor: Actor, riderId: string) {
     offers: rows.map((r) => ({
       offer_id: r.offerId,
       order_id: r.orderId,
-      expires_at: r.expiresAt.toISOString(),
     })),
   };
 }

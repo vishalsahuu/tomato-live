@@ -417,7 +417,6 @@ export const openApiDocument = {
           items: object({
             offer_id: uuid,
             order_id: uuid,
-            expires_at: { type: 'string', format: 'date-time' },
           }),
         },
       }),

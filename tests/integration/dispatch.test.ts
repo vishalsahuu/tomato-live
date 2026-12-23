@@ -149,6 +149,7 @@ describe('asynchronous dispatch, timeout, and re-offer', () => {
     });
     expect(offer.offer_id).toBeDefined();
     expect(offer.order_id).toBe(orderId);
+    expect(Object.keys(offer).sort()).toEqual(['offer_id', 'order_id']);
 
     // Duplicate dispatch job must be a safe no-op
     const dupRes = await dispatchOrder(orderId);

@@ -127,7 +127,17 @@ export const trackOrder = handle(async (req, res) => {
 
   req.on('close', cleanup);
   req.on('error', cleanup);
-  await sub.subscribe(channel);
+  res.on('close', cleanup);
+  try {
+    await sub.subscribe(channel);
+    if (closed) {
+      sub.unsubscribe(channel).catch(() => undefined);
+      sub.quit().catch(() => undefined);
+    }
+  } catch (err) {
+    cleanup();
+    throw err;
+  }
 });
 
 export const askSupport = handle(async (req, res) => {

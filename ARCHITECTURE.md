@@ -260,7 +260,7 @@ sequenceDiagram
   - Handled via a single Redis pipeline (`GEOADD riders:geo`, `ZADD riders:last_seen`, `SETEX rider:pos:<id>`) — `O(log N)` memory writes (~0.2 ms each) — plus a single-row upsert into `rider_locations` (no unbounded GPS history table growth).
   - Nearest-rider lookups hit Redis `GEOSEARCH` first; PostGIS `ST_DWithin` with GiST index serves as fallback.
   - Restaurant coordinates are cached in Redis for 1 hour.
-- **Verified locally**: Simulator (`npm run simulate`) processed **300 concurrent orders + 100 moving riders** (capacity 3) in **42.12s** with **300/300 assigned**, **0 duplicate assignments**, and **0 over-capacity riders** (webhook p95 `110ms`, create p95 `236ms`, accept p95 `544ms`).
+- **Verified locally**: Simulator (`npm run simulate`) processed **300 concurrent orders + 100 moving riders** (capacity 3) in **42.06s** with **300/300 assigned**, **0 duplicate assignments**, and **0 over-capacity riders** (webhook p95 `104ms`, create p95 `248ms`, READY p95 `353ms`, accept p95 `447ms`).
 
 ---
 
