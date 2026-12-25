@@ -1,6 +1,7 @@
+import { EventEmitter } from 'node:events';
 import { env } from '../config/env';
 import { logger } from '../config/logger';
-import { redis } from '../config/redis';
+import { createSubscriber, redis } from '../config/redis';
 import { db, type Tx } from '../db/client';
 import { AppError } from '../lib/errors';
 import { computeEta, type Coordinates, type EtaResult } from '../lib/geo';
@@ -11,6 +12,72 @@ import { getRiderLocation } from './locations';
 
 export const trackChannel = (orderId: string) => `order:track:${orderId}`;
 export const riderOfferChannel = (riderId: string) => `rider:offers:${riderId}`;
+
+// Shared multiplexed Redis Pub/Sub subscriber so thousands of concurrent SSE clients
+// share a single Redis TCP connection instead of opening one connection per client.
+type SubscriberClient = ReturnType<typeof createSubscriber>;
+let sharedSub: SubscriberClient | null = null;
+const bus = new EventEmitter();
+bus.setMaxListeners(0);
+const channelRefCounts = new Map<string, number>();
+
+function getSharedSubscriber(): SubscriberClient {
+  if (!sharedSub) {
+    const sub = createSubscriber();
+    sub.on('message', (channel, raw) => {
+      bus.emit(channel, raw);
+    });
+    sharedSub = sub;
+  }
+  return sharedSub;
+}
+
+export async function subscribeOrderChannel(
+  orderId: string,
+  listener: (raw: string) => void,
+): Promise<() => Promise<void>> {
+  const channel = trackChannel(orderId);
+  const sub = getSharedSubscriber();
+  const prev = channelRefCounts.get(channel) ?? 0;
+  channelRefCounts.set(channel, prev + 1);
+  bus.on(channel, listener);
+
+  if (prev === 0) {
+    try {
+      await sub.subscribe(channel);
+    } catch (err) {
+      bus.off(channel, listener);
+      const next = (channelRefCounts.get(channel) ?? 1) - 1;
+      if (next <= 0) channelRefCounts.delete(channel);
+      else channelRefCounts.set(channel, next);
+      throw err;
+    }
+  }
+
+  let released = false;
+  return async () => {
+    if (released) return;
+    released = true;
+    bus.off(channel, listener);
+    const next = (channelRefCounts.get(channel) ?? 1) - 1;
+    if (next <= 0) {
+      channelRefCounts.delete(channel);
+      await sub.unsubscribe(channel).catch(() => undefined);
+    } else {
+      channelRefCounts.set(channel, next);
+    }
+  };
+}
+
+export async function closeTrackingSubscriber(): Promise<void> {
+  if (sharedSub) {
+    const sub = sharedSub;
+    sharedSub = null;
+    channelRefCounts.clear();
+    bus.removeAllListeners();
+    await sub.quit().catch(() => undefined);
+  }
+}
 
 export interface TrackingSnapshot {
   orderId: string;

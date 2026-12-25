@@ -7,13 +7,23 @@ import { point, riderLocations, riders } from '../db/schema';
 import { AppError } from '../lib/errors';
 import { computeEta, type Coordinates } from '../lib/geo';
 import type { Actor } from '../middleware/auth';
-import { getActiveAssignedOrdersForRider, getOrderCoords } from '../repositories/orders';
+import { getActiveAssignedOrdersForRider } from '../repositories/orders';
 import { findRiderById } from '../repositories/users';
 
 export const RIDERS_GEO_KEY = 'riders:geo';
 export const RIDERS_LAST_SEEN_KEY = 'riders:last_seen';
 export const riderPosKey = (riderId: string) => `rider:pos:${riderId}`;
 export const restaurantLocKey = (restaurantId: string) => `restaurant:loc:${restaurantId}`;
+export const orderCoordsKey = (orderId: string) => `order:coords:${orderId}`;
+
+/** Invalidates cached rider delivery metadata (called on assignment/lifecycle changes). */
+export async function invalidateRiderActiveOrders(riderId: string): Promise<void> {
+  try {
+    await redis.del(`rider:active_orders:${riderId}`);
+  } catch {
+    // Best-effort cache cleanup.
+  }
+}
 
 export interface RiderLocationSnapshot extends Coordinates {
   updatedAt: string;
@@ -85,41 +95,82 @@ export async function updateRiderLocation(
   await syncRiderLocationToRedis(riderId, { lat: input.lat, lng: input.lng }, effectiveAvailable, now);
 
   // Fan out location + freshly recalculated ETA to any active orders assigned to this rider.
+  // Uses one indexed lookup + cached immutable order coordinates to avoid N+1 DB transactions on 5s pings.
   const activeOrders = await getActiveAssignedOrdersForRider(riderId);
   if (activeOrders.length > 0) {
     const coordsList = await Promise.all(
-      activeOrders.map((o) => db.transaction((tx) => getOrderCoords(tx, o.id))),
-    );
-    await Promise.all(
-      activeOrders.map(async (order, idx) => {
-        const coords = coordsList[idx];
-        const eta = computeEta({
-          status: order.status,
-          restaurantLocation: coords.restaurant,
-          deliveryLocation: coords.delivery,
-          riderLocation: { lat: input.lat, lng: input.lng },
-          riderAssigned: true,
-          speedKmh: env.AVG_DELIVERY_SPEED_KMH,
-          prepBufferMinutes: env.PREP_BUFFER_MINUTES,
-          nowMs: now.getTime(),
-        });
-        const seq = await redis.incr(`order:seq:${order.id}`);
-        await redis.expire(`order:seq:${order.id}`, 86_400);
-        const eventPayload = {
-          id: `${now.getTime()}-${seq}`,
-          event: 'rider.location',
-          timestamp: now.toISOString(),
-          data: {
-            orderId: order.id,
-            status: order.status,
-            riderId,
-            location: { lat: input.lat, lng: input.lng, updatedAt: now.toISOString() },
-            eta,
-          },
+      activeOrders.map(async (o) => {
+        try {
+          const cached = await redis.get(orderCoordsKey(o.id));
+          if (cached) return JSON.parse(cached) as { restaurant: Coordinates | null; delivery: Coordinates | null };
+        } catch {
+          // Fall through to DB lookup.
+        }
+        const res = await db.execute<{
+          d_lat: number | null;
+          d_lng: number | null;
+          r_lat: number | null;
+          r_lng: number | null;
+        }>(sql`
+          SELECT
+            ST_Y(o.delivery_location::geometry) AS d_lat,
+            ST_X(o.delivery_location::geometry) AS d_lng,
+            ST_Y(r.location::geometry) AS r_lat,
+            ST_X(r.location::geometry) AS r_lng
+          FROM orders o
+          JOIN restaurants r ON r.id = o.restaurant_id
+          WHERE o.id = ${o.id}
+        `);
+        const row = res.rows[0];
+        const coords = {
+          delivery: row && row.d_lat !== null && row.d_lng !== null ? { lat: Number(row.d_lat), lng: Number(row.d_lng) } : null,
+          restaurant: row && row.r_lat !== null && row.r_lng !== null ? { lat: Number(row.r_lat), lng: Number(row.r_lng) } : null,
         };
-        await redis.publish(`order:track:${order.id}`, JSON.stringify(eventPayload));
+        await redis.set(orderCoordsKey(o.id), JSON.stringify(coords), 'EX', 3600).catch(() => undefined);
+        return coords;
       }),
     );
+    const pipe = redis.pipeline();
+    const events: { orderId: string; payload: Record<string, unknown> }[] = [];
+    for (let idx = 0; idx < activeOrders.length; idx++) {
+      const order = activeOrders[idx];
+      const coords = coordsList[idx];
+      const eta = computeEta({
+        status: order.status,
+        restaurantLocation: coords.restaurant,
+        deliveryLocation: coords.delivery,
+        riderLocation: { lat: input.lat, lng: input.lng },
+        riderAssigned: true,
+        speedKmh: env.AVG_DELIVERY_SPEED_KMH,
+        prepBufferMinutes: env.PREP_BUFFER_MINUTES,
+        nowMs: now.getTime(),
+      });
+      events.push({
+        orderId: order.id,
+        payload: {
+          orderId: order.id,
+          status: order.status,
+          riderId,
+          location: { lat: input.lat, lng: input.lng, updatedAt: now.toISOString() },
+          eta,
+        },
+      });
+      pipe.incr(`order:seq:${order.id}`);
+      pipe.expire(`order:seq:${order.id}`, 86_400);
+    }
+    const seqRes = await pipe.exec();
+    const pubPipe = redis.pipeline();
+    for (let idx = 0; idx < events.length; idx++) {
+      const seq = Number(seqRes?.[idx * 2]?.[1] ?? 1);
+      const evt = {
+        id: `${now.getTime()}-${seq}`,
+        event: 'rider.location',
+        timestamp: now.toISOString(),
+        data: events[idx].payload,
+      };
+      pubPipe.publish(`order:track:${events[idx].orderId}`, JSON.stringify(evt));
+    }
+    await pubPipe.exec();
   }
 
   return {

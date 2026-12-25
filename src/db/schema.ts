@@ -43,6 +43,15 @@ export const restaurants = pgTable('restaurants', {
   location: geography('location').notNull(),
   createdAt: createdAt(),
 });
+export const menuItems = pgTable('menu_items', {
+  id: id(),
+  restaurantId: uuid('restaurant_id').notNull(),
+  name: text('name').notNull(),
+  unitPrice: integer('unit_price').notNull(),
+  isActive: boolean('is_active').notNull().default(true),
+  createdAt: createdAt(),
+  updatedAt: updatedAt(),
+});
 export const riders = pgTable('riders', {
   id: id(),
   userId: uuid('user_id').notNull(),

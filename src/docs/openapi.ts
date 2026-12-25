@@ -122,7 +122,7 @@ export const openApiDocument = {
           403: error('FORBIDDEN'),
           404: error('RESTAURANT_NOT_FOUND'),
           413: tooLarge,
-          422: error('IDEMPOTENCY_KEY_REUSED'),
+          422: error('IDEMPOTENCY_KEY_REUSED', 'PRICE_MISMATCH'),
           429: rateLimited,
           500: serverError,
         },
@@ -186,7 +186,8 @@ export const openApiDocument = {
         summary: 'Live order tracking stream (Server-Sent Events)',
         description:
           'Streams `snapshot`, `order.status`, `offer.created`, `offer.expired`, `dispatch.no_rider`, `rider.assigned`, ' +
-          'and `rider.location` events with recalculated ETA. Supports `Last-Event-ID` on reconnect.',
+          'and `rider.location` events with recalculated ETA over multiplexed Redis Pub/Sub. Requires the `Authorization: Bearer <token>` header ' +
+          '(use fetch-based SSE or an EventSource polyfill in browsers). On reconnect, `Last-Event-ID` is echoed in `reconnectedFrom` alongside a fresh DB snapshot; Redis Pub/Sub is ephemeral and does not provide persistent event replay.',
         security: bearer,
         parameters: [
           idParam,
@@ -285,8 +286,9 @@ export const openApiDocument = {
         tags: ['Support'],
         summary: 'Grounded AI customer support query',
         description:
-          'Retrieves real order status, rider location, ETA, offer history, and delay classification using backend tools. ' +
-          'Never fabricates unavailable status, location, or ETA.',
+          'Deterministic rule-based multi-intent parser backed by real database/tracking tool calls ' +
+          '(`findLatestCustomerOrder`, `getOrderDetails`, `getOrderHistory`, `getOfferSummary`, `getTrackingSnapshot`, `classifyDelay`). ' +
+          'Does not call an external LLM; guarantees zero fabricated status, rider coordinates, or ETA.',
         security: bearer,
         requestBody: body('SupportAsk', { orderId: exampleId, question: 'Why is my order late?' }),
         responses: {
@@ -321,7 +323,9 @@ export const openApiDocument = {
           'Header `X-Signature: t=<unix seconds>,v1=<hex>`, where hex is HMAC-SHA256 of `<t>.<raw body>` with ' +
           'PAYMENT_WEBHOOK_SECRET. Timestamps outside the tolerance (default 300 s) are rejected.\n\n' +
           'A repeated event id returns `duplicate: true` and changes nothing. Event types other than payment.succeeded ' +
-          '(including payment.failed, recorded safely without accepting the order) return `ignored: true`. For payment.succeeded, ' +
+          '(including payment.failed, recorded safely without accepting the order) return `ignored: true`. A second ' +
+          'payment.succeeded with a different event id for an already paid order is flagged in order history and returns ' +
+          '`ignored: true, duplicatePayment: true`. For payment.succeeded, ' +
           '`data.amount` must equal the order total. A rejected event is not recorded, so it can be retried. A payment for an ' +
           'order that is no longer PLACED is stored as REFUND_PENDING.',
         parameters: [{ name: 'X-Signature', in: 'header', required: true, schema: { type: 'string' } }],
@@ -341,7 +345,8 @@ export const openApiDocument = {
       post: {
         tags: ['Evaluation'],
         summary: 'Create test actors with tokens',
-        description: 'Unauthenticated. The route exists only when EVAL_HOOK_ENABLED=true; otherwise it returns 404.',
+        description:
+          'Unauthenticated and rate-limited. The route exists only when EVAL_HOOK_ENABLED=true; otherwise it returns 404.',
         requestBody: body('EvalActors', { riders: 10, restaurants: 5, customers: 10, near: point, rider_capacity: 2 }),
         responses: {
           201: ok('Actors created', 'EvalResult'),
@@ -467,7 +472,12 @@ export const openApiDocument = {
         },
       },
       WebhookReceipt: object(
-        { received: { type: 'boolean' }, duplicate: { type: 'boolean' }, ignored: { type: 'boolean' } },
+        {
+          received: { type: 'boolean' },
+          duplicate: { type: 'boolean' },
+          ignored: { type: 'boolean' },
+          duplicatePayment: { type: 'boolean' },
+        },
         ['received'],
       ),
       EvalActors: object({

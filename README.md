@@ -15,9 +15,9 @@ Real-time food delivery order dispatch, live tracking (SSE), HMAC-verified payme
 | **M2** | Order State Machine & Idempotency | ✅ Complete | `PLACED → ACCEPTED → READY → PICKED_UP → DELIVERED` + cancel rules, 24h user-scoped `Idempotency-Key`, full `order_status_history` & timestamps |
 | **M3** | Rider Locations & 60s Offline Detection | ✅ Complete | Redis `GEO` (`riders:geo`) + heartbeat ZSET + PostGIS GiST fallback + auto-offline sweep after 60s silence |
 | **M4** | Async Dispatch Engine & Concurrency Safety | ✅ Complete | BullMQ worker (never in HTTP request), 30s DB-clock expiry + auto re-offer, global lock order `orders → riders → rider_offers`, `UNIQUE (order_id)`, capacity enforcement |
-| **M5** | Live Tracking (SSE) & Dynamic ETA | ✅ Complete | `GET /api/orders/:id/track`, Redis Pub/Sub fan-out, `Last-Event-ID` reconnect, live Haversine ETA updates on rider pings |
-| **M6** | Signed Payment Webhook | ✅ Complete | `POST /api/payments/webhook`, raw-body HMAC-SHA256 (`X-Signature`), replay tolerance, amount check, idempotent `event_id`, safe `payment.failed` handling |
-| **M7** | Grounded AI Support & Delay Classification | ✅ Complete | `POST /api/support/ask`, real DB/tracking tool calls, zero fabricated status/ETA/location, delay reason classification |
+| **M5** | Live Tracking (SSE) & Dynamic ETA | ✅ Complete | `GET /api/orders/:id/track`, multiplexed Redis Pub/Sub (1 TCP sub across all clients), fresh snapshot on `Last-Event-ID` reconnect, live Haversine ETA updates on rider pings |
+| **M6** | Signed Payment Webhook | ✅ Complete | `POST /api/payments/webhook` (mock payment provider hook), raw-body HMAC-SHA256 (`X-Signature`), replay tolerance, amount check, idempotent `event_id`, duplicate-payment flagging, safe `payment.failed` handling |
+| **M7** | Grounded AI Support & Delay Classification | ✅ Complete | `POST /api/support/ask`, deterministic multi-intent tool-calling (`findLatestCustomerOrder`, `getOrderDetails`, `getTrackingSnapshot`, `classifyDelay`) backed by real DB records; zero fabricated status/ETA/location |
 | **G1** | Dispatch Race Integration Tests | ✅ Complete | Simultaneous 2-rider acceptance, simultaneous capacity limit, timeout & re-offer, duplicate job safety |
 | **G2** | Load & Concurrency Simulator | ✅ Complete | `npm run simulate` — **300 orders + 100 moving riders** in `42.06s`, `300/300` assigned, 0 double assignments, 0 over-capacity riders |
 | **Bonus 1** | Route-based 2-Order Batching | ✅ Complete | Matches orders sharing pickup corridor & delivery heading/proximity for `capacity >= 2` riders |
@@ -220,21 +220,31 @@ SIM_BASE_URL=http://127.0.0.1:3000 SIM_ORDERS=300 SIM_RIDERS=100 SIM_RIDER_CAPAC
 ```
 Verifies zero duplicate assignments, zero over-capacity riders, and prints p50/p95/p99 latencies.
 
-### Verified Audit Results (2026-12-24)
+### Verified QA & Audit Results (2026-12-25)
 
-Executed against real **PostgreSQL 16 + PostGIS 3.4** and **Redis 7**:
+Executed against real **PostgreSQL 16 + PostGIS 3.4** and **Redis 7** (see [QA_TEST_REPORT.md](./QA_TEST_REPORT.md), [PERFORMANCE_REPORT.md](./PERFORMANCE_REPORT.md), [SECURITY_AUDIT.md](./SECURITY_AUDIT.md), and [REQUIREMENT_COVERAGE.md](./REQUIREMENT_COVERAGE.md)):
 
 | Check | Result |
 |---|---|
 | `npm run lint -- --max-warnings=0` | Pass (0 errors, 0 warnings) |
-| `npm run typecheck` | Pass |
-| `npm run build` | Pass |
-| `npm run migrate:prod` (run twice) | Pass (idempotent) |
+| `npm run typecheck` & `npm run build` | Pass |
+| `npm run migrate:prod` (migrations `001`–`003`, run twice) | Pass (idempotent) |
 | `npm run test:unit` | **25 / 25** passed (9 suites) |
-| `npm run test:integration` | **28 / 28** passed (2 files, incl. strict `offer_id`/`order_id` contract) |
-| Simulator (`300` orders, `100` moving riders, capacity `3`) | **42.06s** — `300/300` assigned, `0` duplicates, `0` over-capacity, `100` batched riders |
-| Simulator latencies (ms) | Create p50=`173`/p95=`248`/p99=`268` · Webhook p50=`85`/p95=`104`/p99=`112` · READY p50=`259`/p95=`353`/p99=`367` · Accept p50=`280`/p95=`447`/p99=`531` |
-| `/health`, `/docs`, `/docs/openapi.json` | HTTP `200` (`status: ok`, postgres `up`, redis `up`) |
+| `npm run test:integration` | **33 / 33** passed (3 files) |
+| `npm run test:qa` | **29 / 29** passed (11 files, incl. 100 concurrent SSE subscribers) |
+| `npm run test:integrity` | **10 / 10** DB & BullMQ invariants passed (`0` violations) |
+| Stress Test 1 — Normal (`200` orders, `100` riders, cap `2`) | **42.18s** — `200/200` assigned, `0` failed, `0` dups, `0` over-cap |
+| Stress Test 2 — Eval (`300` orders, `100` riders, cap `3`) | **45.44s** — `300/300` assigned, `0` failed, `0` dups, `0` over-cap |
+| Stress Test 3 — Burst (`300` orders, conc `60`, cap `3`) | **42.62s** — `300/300` assigned, `0` failed, `0` dups, `0` over-cap |
+| Stress Test 4 — Location (`100` riders, 5s pings, ~2 min) | **116.53s** — `2,400/2,400` OK, `0` failed, `p95=171ms` |
+| Stress Test 5 — Sustained (5 min full delivery lifecycle) | **301.73s** — `9,225/9,225` reqs OK, `615/615` orders, `0` dups, `0` over-cap |
+
+Additional QA commands:
+```bash
+npm run test:qa         # 11-file QA suite
+npm run test:integrity  # 10-point DB & BullMQ integrity checker
+npm run test:stress     # Configurable stress workloads (normal, eval, burst, location, sustained)
+```
 
 ---
 
@@ -250,8 +260,12 @@ This project was built iteratively with AI-assisted engineering:
 
 ## Known Limitations
 
-- Rate limiting is in-memory per instance; attach `rate-limit-redis` when running multiple API replicas.
-- Item prices are client-supplied (no menu catalog table yet).
-- ETA uses straight-line Haversine distance with configurable city speed instead of live road traffic routing.
-- Payment webhooks do not carry currency codes, so only integer amount equality is verified.
-- Swagger UI assets load from `cdn.jsdelivr.net`; `/docs/openapi.json` has no external dependency.
+- **AI Support (`POST /api/support/ask`):** Uses deterministic rule/keyword multi-intent routing over real DB/tracking tool functions (not an external LLM agent). This eliminates hallucinations and API outages while keeping responses strictly grounded.
+- **SSE Authentication & Replay:** `GET /api/orders/:id/track` requires `Authorization: Bearer <token>` (browsers must use `fetch()` streaming or an `EventSource` polyfill, since native `EventSource` cannot send custom headers). On reconnect, `Last-Event-ID` is echoed in `reconnectedFrom` and a fresh DB `snapshot` is sent; Redis Pub/Sub is ephemeral and does not provide persistent historical event replay.
+- **Idempotency-Key:** Optional on `POST /api/orders` for backwards compatibility with callers that omit it; passing the header enforces strict 24-hour user-scoped idempotency.
+- **Server-side pricing (`menu_items`):** Enforced automatically whenever a restaurant has matching active `menu_items` rows (`422 PRICE_MISMATCH` on tampering). Restaurants without catalog rows keep backwards compatibility for automated evaluation hooks.
+- **Rate limiting:** In-memory per instance (`express-rate-limit`); attach `rate-limit-redis` when running multiple API replicas.
+- **Mock payment webhook:** `PAYMENT_WEBHOOK_SECRET=whsec_aiopen_r2_test` is the public challenge test secret only — never trust it in real payment processing. No currency field is included in the challenge webhook payload.
+- **Dependency advisories:** `npm audit --omit=dev` reports 4 advisories (`zod@3.25.76` high, `bullmq@5.81.6` moderate via `cron-parser@4.9.0` & `semver@7.8.5`), all requiring semver-major upgrades (`zod@4.6.7`, `bullmq@6.9.2`). Deferred to avoid breaking changes before submission.
+- **ETA model:** Straight-line Haversine distance with configurable city speed instead of live road traffic routing.
+- **Swagger UI:** Assets load from `cdn.jsdelivr.net`; `/docs/openapi.json` has no external dependency.

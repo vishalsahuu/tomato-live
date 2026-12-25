@@ -111,12 +111,12 @@ export function classifyDelay(snapshot: TrackingSnapshot, nowMs = Date.now()): D
   };
 }
 
-function classifyQuestionIntent(question: string): 'where' | 'late' | 'eta' | 'general' {
+function classifyQuestionIntents(question: string): { where: boolean; late: boolean; eta: boolean } {
   const q = question.toLowerCase();
-  if (/where|location|track|status|rider/.test(q)) return 'where';
-  if (/late|delay|slow|why|taking so long|wait/.test(q)) return 'late';
-  if (/when|eta|arrive|time|how long|minutes/.test(q)) return 'eta';
-  return 'general';
+  const where = /\b(where|location|track|status|rider|assigned)\b/.test(q);
+  const late = /\b(late|delay|delayed|slow|why|taking so long|wait|waiting)\b/.test(q);
+  const eta = /\b(when|eta|arrive|arrival|time|how long|minutes|estimate|estimated)\b/.test(q);
+  return { where, late, eta };
 }
 
 function formatLocationSentence(snapshot: TrackingSnapshot): string {
@@ -226,19 +226,22 @@ export async function askSupport(actor: Actor, input: { orderId?: string; questi
   // Tool 4: delay classification.
   toolsUsed.push('classifyDelay');
   const delay = classifyDelay(snapshot);
-  const intent = classifyQuestionIntent(input.question);
+  const intents = classifyQuestionIntents(input.question);
+  const anySpecific = intents.where || intents.late || intents.eta;
 
-  const statusLine = `Your order (${snapshot.orderId}) from ${snapshot.restaurant.name ?? 'the restaurant'} is currently ${snapshot.status}.`;
-  let answer: string;
-  if (intent === 'where') {
-    answer = `${statusLine} ${formatLocationSentence(snapshot)} ${formatEtaSentence(snapshot)}`;
-  } else if (intent === 'late') {
-    answer = `${statusLine} ${delay.explanation} ${formatEtaSentence(snapshot)}`;
-  } else if (intent === 'eta') {
-    answer = `${statusLine} ${formatEtaSentence(snapshot)} ${delay.isDelayed ? delay.explanation : ''}`.trim();
-  } else {
-    answer = `${statusLine} ${delay.explanation} ${formatLocationSentence(snapshot)} ${formatEtaSentence(snapshot)}`;
+  const parts: string[] = [
+    `Your order (${snapshot.orderId}) from ${snapshot.restaurant.name ?? 'the restaurant'} is currently ${snapshot.status}.`,
+  ];
+  if (!anySpecific || intents.late || delay.isDelayed) {
+    parts.push(delay.explanation);
   }
+  if (!anySpecific || intents.where) {
+    parts.push(formatLocationSentence(snapshot));
+  }
+  if (!anySpecific || intents.eta || intents.where || intents.late) {
+    parts.push(formatEtaSentence(snapshot));
+  }
+  const answer = parts.join(' ').trim();
 
   return {
     answer,

@@ -37,6 +37,13 @@ export function apiRouter(options: { evalHook: boolean }): Router {
   router.post('/support/ask', apiLimit, authenticate, c.askSupport);
   router.get('/dispatch/status', apiLimit, c.dispatchStatus);
 
-  if (options.evalHook) router.post('/eval/actors', c.evalHook);
+  const evalLimit = rateLimit({
+    windowMs: 60_000,
+    limit: Math.max(30, env.RATE_LIMIT_MAX),
+    standardHeaders: true,
+    legacyHeaders: false,
+  });
+
+  if (options.evalHook) router.post('/eval/actors', evalLimit, c.evalHook);
   return router;
 }

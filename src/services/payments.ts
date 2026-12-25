@@ -1,5 +1,6 @@
 import { eq } from 'drizzle-orm';
 import { env } from '../config/env';
+import { logger } from '../config/logger';
 import { db } from '../db/client';
 import { orders, payments, webhookEvents } from '../db/schema';
 import { AppError } from '../lib/errors';
@@ -57,7 +58,17 @@ export async function processWebhook(signature: string | undefined, rawBody: Buf
     const order = await lockOrder(tx, data.order_id);
     if (!order) throw new AppError(404, 'ORDER_NOT_FOUND', 'Order not found');
     if (order.total !== data.amount) throw new AppError(422, 'AMOUNT_MISMATCH', 'Amount does not match order total');
-    if (await findPayment(tx, order.id)) return { received: true, ignored: true as const };
+    if (await findPayment(tx, order.id)) {
+      logger.warn({ orderId: order.id, eventId: event.id }, 'duplicate payment.succeeded received with new event_id; refund review needed');
+      await recordHistory(tx, {
+        orderId: order.id,
+        fromStatus: order.status,
+        toStatus: order.status,
+        actorRole: 'PAYMENT',
+        note: `Duplicate payment.succeeded flagged for refund review (event ${event.id})`,
+      });
+      return { received: true, ignored: true as const, duplicatePayment: true as const };
+    }
 
     const payable = order.status === 'PLACED';
     const now = new Date();

@@ -4,6 +4,7 @@ import { logger } from './config/logger';
 import { redis } from './config/redis';
 import { pool } from './db/client';
 import { closeDispatchQueue } from './queues/dispatch';
+import { closeTrackingSubscriber } from './services/tracking';
 import { startDispatchWorker } from './workers/dispatch';
 import { startMaintenance } from './workers/maintenance';
 
@@ -26,6 +27,7 @@ async function main() {
         await stopDispatch();
         await stopMaintenance();
         await closeDispatchQueue();
+        await closeTrackingSubscriber();
         await redis.quit();
         await pool.end();
         process.exit(0);

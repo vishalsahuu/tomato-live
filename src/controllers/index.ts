@@ -1,7 +1,7 @@
 import { sql } from 'drizzle-orm';
 import { env } from '../config/env';
 import { logger } from '../config/logger';
-import { createSubscriber, redis } from '../config/redis';
+import { redis } from '../config/redis';
 import { db } from '../db/client';
 import { actorOf } from '../middleware/auth';
 import { handle, parse } from '../middleware/http';
@@ -14,7 +14,7 @@ import * as orderService from '../services/orders';
 import { processWebhook } from '../services/payments';
 import * as supportService from '../services/support';
 import { getSurgeSnapshot } from '../services/surge';
-import { getAuthorizedTrackingSnapshot, trackChannel } from '../services/tracking';
+import { getAuthorizedTrackingSnapshot, subscribeOrderChannel } from '../services/tracking';
 import * as s from '../validators/schemas';
 
 export const registerCustomer = handle(async (req, res) => {
@@ -94,16 +94,18 @@ export const trackOrder = handle(async (req, res) => {
     return;
   }
 
-  const sub = createSubscriber();
-  const channel = trackChannel(id);
   let closed = false;
+  let unsubscribe: (() => Promise<void>) | null = null;
 
   const cleanup = () => {
     if (closed) return;
     closed = true;
     clearInterval(heartbeat);
-    sub.unsubscribe(channel).catch(() => undefined);
-    sub.quit().catch(() => undefined);
+    if (unsubscribe) {
+      const fn = unsubscribe;
+      unsubscribe = null;
+      fn().catch(() => undefined);
+    }
     if (!res.writableEnded) res.end();
   };
 
@@ -112,7 +114,7 @@ export const trackOrder = handle(async (req, res) => {
   }, env.SSE_HEARTBEAT_MS);
   heartbeat.unref();
 
-  sub.on('message', (_ch, raw) => {
+  const onMessage = (raw: string) => {
     if (closed) return;
     try {
       const msg = JSON.parse(raw) as { id: string; event: string; timestamp: string; data: Record<string, unknown> };
@@ -123,20 +125,22 @@ export const trackOrder = handle(async (req, res) => {
     } catch (err) {
       logger.warn({ err, orderId: id }, 'malformed tracking pubsub message');
     }
-  });
+  };
 
   req.on('close', cleanup);
   req.on('error', cleanup);
   res.on('close', cleanup);
   try {
-    await sub.subscribe(channel);
+    const unsub = await subscribeOrderChannel(id, onMessage);
     if (closed) {
-      sub.unsubscribe(channel).catch(() => undefined);
-      sub.quit().catch(() => undefined);
+      await unsub();
+    } else {
+      unsubscribe = unsub;
     }
   } catch (err) {
+    // Headers are already flushed — never pass into JSON errorHandler.
+    logger.error({ err, orderId: id }, 'failed to subscribe tracking stream');
     cleanup();
-    throw err;
   }
 });
 

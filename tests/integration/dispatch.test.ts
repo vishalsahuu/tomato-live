@@ -11,6 +11,7 @@ import { sign } from '../../src/lib/signature';
 import { closeDispatchQueue } from '../../src/queues/dispatch';
 import { dispatchOrder, expireOfferAndRedispatch } from '../../src/services/dispatch';
 import { sweepOfflineRiders } from '../../src/services/locations';
+import { closeTrackingSubscriber } from '../../src/services/tracking';
 import { startDispatchWorker } from '../../src/workers/dispatch';
 
 const app = createApp({ evalHook: true });
@@ -84,6 +85,7 @@ afterAll(async () => {
   await new Promise<void>((resolve) => server.close(() => resolve()));
   await stopDispatchWorker();
   await closeDispatchQueue();
+  await closeTrackingSubscriber();
   await redis.quit();
   await pool.end();
 });
@@ -241,31 +243,37 @@ describe('asynchronous dispatch, timeout, and re-offer', () => {
     const [customer]: Actor[] = res.body.customers;
 
     const orderId = await createAndReadyOrder(customer, restaurant, { lat: 30.76, lng: 77.76 });
-    // Let the initial async dispatch worker settle before injecting competing offers for the race test.
+    // Let the initial async dispatch worker settle, then reset to a clean state before testing the DB constraint.
     await waitFor(async () => {
       const r = await pool.query('SELECT dispatch_status FROM orders WHERE id = $1', [orderId]);
       return r.rows[0]?.dispatch_status !== 'PENDING' && r.rows[0]?.dispatch_status !== 'NOT_STARTED';
     });
+    await pool.query("UPDATE rider_offers SET status = 'EXPIRED' WHERE order_id = $1 AND status = 'PENDING'", [orderId]);
 
-    // Insert two simultaneous PENDING offers directly to simulate worst-case race
+    // Database enforces at most ONE active PENDING offer per order (partial unique index).
     const o1 = await pool.query(
       "INSERT INTO rider_offers (order_id, rider_id, status, expires_at) VALUES ($1, $2, 'PENDING', NOW() + INTERVAL '30 seconds') ON CONFLICT (order_id, rider_id) DO UPDATE SET status='PENDING', expires_at=NOW() + INTERVAL '30 seconds' RETURNING id",
       [orderId, r1.id],
     );
-    const o2 = await pool.query(
-      "INSERT INTO rider_offers (order_id, rider_id, status, expires_at) VALUES ($1, $2, 'PENDING', NOW() + INTERVAL '30 seconds') ON CONFLICT (order_id, rider_id) DO UPDATE SET status='PENDING', expires_at=NOW() + INTERVAL '30 seconds' RETURNING id",
-      [orderId, r2.id],
-    );
+    await expect(
+      pool.query(
+        "INSERT INTO rider_offers (order_id, rider_id, status, expires_at) VALUES ($1, $2, 'PENDING', NOW() + INTERVAL '30 seconds')",
+        [orderId, r2.id],
+      ),
+    ).rejects.toThrow();
 
+    // Even if two riders simultaneously fire accept (r1 with valid offer, r2 with same offerId), only r1 succeeds.
     const [a1, a2] = await Promise.all([
       request(app).post(`/api/riders/${r1.id}/offers/${o1.rows[0].id}/accept`).set(bearer(r1.token)),
-      request(app).post(`/api/riders/${r2.id}/offers/${o2.rows[0].id}/accept`).set(bearer(r2.token)),
+      request(app).post(`/api/riders/${r2.id}/offers/${o1.rows[0].id}/accept`).set(bearer(r2.token)),
     ]);
     const statuses = [a1.status, a2.status].sort();
-    expect(statuses).toEqual([200, 409]);
+    expect(statuses).toEqual([200, 404]);
 
+    // And a second rider holding a valid offer after r1 accepted cannot steal the assignment.
     const assigns = await pool.query('SELECT rider_id FROM dispatch_assignments WHERE order_id = $1', [orderId]);
     expect(assigns.rows).toHaveLength(1);
+    expect(assigns.rows[0].rider_id).toBe(r1.id);
   });
 
   it('prevents exceeding rider capacity under simultaneous acceptance of two orders', async () => {

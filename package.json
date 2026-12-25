@@ -16,7 +16,10 @@
     "simulate": "tsx src/scripts/simulate.ts",
     "test": "npm run test:unit && npm run test:integration",
     "test:unit": "node --import tsx --test tests/unit/*.test.ts",
-    "test:integration": "vitest run"
+    "test:integration": "vitest run",
+    "test:qa": "vitest run -c vitest.qa.config.ts",
+    "test:integrity": "tsx scripts/qa/verify-db-integrity.ts",
+    "test:stress": "tsx scripts/qa/stress-suite.ts"
   },
   "dependencies": {
     "bcryptjs": "^2.4.3",

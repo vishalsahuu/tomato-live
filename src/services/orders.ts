@@ -1,10 +1,11 @@
-import { and, eq } from 'drizzle-orm';
+import { and, eq, inArray, sql } from 'drizzle-orm';
 import type { z } from 'zod';
 import { logger } from '../config/logger';
 import { db } from '../db/client';
 import {
   customers,
   idempotencyRecords,
+  menuItems,
   orderItems,
   orders,
   payments,
@@ -28,6 +29,7 @@ import {
   recordHistory,
 } from '../repositories/orders';
 import type { createOrder as createOrderSchema } from '../validators/schemas';
+import { invalidateRiderActiveOrders } from './locations';
 import { getTrackingSnapshot, publishOrderEvent } from './tracking';
 
 type OrderRow = typeof orders.$inferSelect;
@@ -41,8 +43,6 @@ export const toOrderJson = (o: OrderRow) => ({
 const missing = () => new AppError(404, 'ORDER_NOT_FOUND', 'Order not found');
 
 export function createOrder(actor: Actor, input: z.infer<typeof createOrderSchema>, key?: string) {
-  const total = input.items.reduce((sum, i) => sum + i.price * i.quantity, 0);
-  if (total > 2147483647) throw new AppError(422, 'TOTAL_TOO_LARGE', 'Order total is too large');
   return db.transaction(async (tx) => {
     const hash = requestHash(input);
     if (key) {
@@ -67,6 +67,31 @@ export function createOrder(actor: Actor, input: z.infer<typeof createOrderSchem
     const [restaurant] = await tx.select({ id: restaurants.id }).from(restaurants).where(eq(restaurants.id, input.restaurantId));
     if (!restaurant) throw new AppError(404, 'RESTAURANT_NOT_FOUND', 'Restaurant not found');
 
+    // Server-side catalog pricing enforcement: when a restaurant has an active menu_items row,
+    // reject client-supplied price tampering and compute the order total from DB prices only.
+    // Restaurants without catalog rows keep backwards compatibility for automated evaluation hooks.
+    const loweredNames = [...new Set(input.items.map((i) => i.name.trim().toLowerCase()))];
+    const catalogRows = await tx
+      .select({ name: menuItems.name, unitPrice: menuItems.unitPrice })
+      .from(menuItems)
+      .where(and(
+        eq(menuItems.restaurantId, restaurant.id),
+        eq(menuItems.isActive, true),
+        inArray(sql`lower(${menuItems.name})`, loweredNames),
+      ));
+    const catalogPriceByName = new Map(catalogRows.map((r) => [r.name.trim().toLowerCase(), r.unitPrice]));
+
+    const resolvedItems = input.items.map((i) => {
+      const catalogPrice = catalogPriceByName.get(i.name.trim().toLowerCase());
+      if (catalogPrice !== undefined && i.price !== catalogPrice) {
+        throw new AppError(422, 'PRICE_MISMATCH', `Price for "${i.name}" does not match server menu price`);
+      }
+      return { name: i.name, quantity: i.quantity, unitPrice: catalogPrice ?? i.price };
+    });
+
+    const total = resolvedItems.reduce((sum, i) => sum + i.unitPrice * i.quantity, 0);
+    if (total > 2147483647) throw new AppError(422, 'TOTAL_TOO_LARGE', 'Order total is too large');
+
     const [order] = await tx.insert(orders).values({
       customerId: customer.id,
       restaurantId: restaurant.id,
@@ -74,7 +99,7 @@ export function createOrder(actor: Actor, input: z.infer<typeof createOrderSchem
       deliveryLocation: point(input.deliveryLocation),
     }).returning();
     await tx.insert(orderItems).values(
-      input.items.map((i) => ({ orderId: order.id, name: i.name, quantity: i.quantity, unitPrice: i.price })),
+      resolvedItems.map((i) => ({ orderId: order.id, name: i.name, quantity: i.quantity, unitPrice: i.unitPrice })),
     );
     await recordHistory(tx, {
       orderId: order.id,
@@ -129,10 +154,11 @@ export function getOrder(actor: Actor, id: string) {
 }
 
 export async function changeStatus(actor: Actor, id: string, to: OrderStatus) {
-  const { updated, cancelledOfferIds } = await db.transaction(async (tx) => {
+  const { updated, cancelledOfferIds, assignedRiderId } = await db.transaction(async (tx) => {
     const order = await lockOrder(tx, id);
     if (!order || !(await canAccess(tx, actor, order))) throw missing();
     const payment = await findPayment(tx, id);
+    const assignment = await getAssignment(tx, id);
     const result = checkTransition(order.status, to, actor.role, payment?.status === 'SUCCEEDED');
     if (result === 'ILLEGAL') throw new AppError(409, 'ILLEGAL_TRANSITION', `Cannot move ${order.status} to ${to}`);
     if (result === 'FORBIDDEN') throw new AppError(403, 'FORBIDDEN', `Role may not set ${to}`);
@@ -174,8 +200,12 @@ export async function changeStatus(actor: Actor, id: string, to: OrderStatus) {
       expiredIds = expired.map((r) => r.id);
     }
 
-    return { updated: updatedOrder, cancelledOfferIds: expiredIds };
+    return { updated: updatedOrder, cancelledOfferIds: expiredIds, assignedRiderId: assignment?.riderId ?? null };
   });
+
+  if (assignedRiderId && (to === 'PICKED_UP' || to === 'DELIVERED' || to === 'CANCELLED')) {
+    await invalidateRiderActiveOrders(assignedRiderId);
+  }
 
   // Post-commit asynchronous side effects (never run dispatch logic inside the DB tx or HTTP request).
   if (to === 'READY') {

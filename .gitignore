@@ -4,5 +4,6 @@ dist
 .env.*
 !.env.example
 verify.log
+scripts/qa/stress-*.json
 *.zip
 *.pdf
