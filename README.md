@@ -222,26 +222,28 @@ Verifies zero duplicate assignments, zero over-capacity riders, and prints p50/p
 
 ### Verified QA & Audit Results (2026-12-25)
 
-Executed against real **PostgreSQL 16 + PostGIS 3.4** and **Redis 7** (see [QA_TEST_REPORT.md](./QA_TEST_REPORT.md), [PERFORMANCE_REPORT.md](./PERFORMANCE_REPORT.md), [SECURITY_AUDIT.md](./SECURITY_AUDIT.md), and [REQUIREMENT_COVERAGE.md](./REQUIREMENT_COVERAGE.md)):
+Executed against real **PostgreSQL 16 + PostGIS 3.4** and **Redis 7** (see [FINAL_GAP_ANALYSIS.md](./reports/FINAL_GAP_ANALYSIS.md), [CAPACITY_2_EVALUATION.md](./reports/CAPACITY_2_EVALUATION.md), [FINAL_SECURITY_REVIEW.md](./reports/FINAL_SECURITY_REVIEW.md), and [FINAL_DEPLOYMENT_READINESS.md](./reports/FINAL_DEPLOYMENT_READINESS.md)):
 
 | Check | Result |
 |---|---|
 | `npm run lint -- --max-warnings=0` | Pass (0 errors, 0 warnings) |
 | `npm run typecheck` & `npm run build` | Pass |
-| `npm run migrate:prod` (migrations `001`–`003`, run twice) | Pass (idempotent) |
+| `npm run migrate:prod` (migrations `001`–`004`, run twice) | Pass (idempotent) |
 | `npm run test:unit` | **25 / 25** passed (9 suites) |
 | `npm run test:integration` | **33 / 33** passed (3 files) |
-| `npm run test:qa` | **29 / 29** passed (11 files, incl. 100 concurrent SSE subscribers) |
+| `npm run test:qa` | **33 / 33** passed (12 files, incl. price tampering & 100 concurrent SSE subscribers) |
 | `npm run test:integrity` | **10 / 10** DB & BullMQ invariants passed (`0` violations) |
-| Stress Test 1 — Normal (`200` orders, `100` riders, cap `2`) | **42.18s** — `200/200` assigned, `0` failed, `0` dups, `0` over-cap |
-| Stress Test 2 — Eval (`300` orders, `100` riders, cap `3`) | **45.44s** — `300/300` assigned, `0` failed, `0` dups, `0` over-cap |
-| Stress Test 3 — Burst (`300` orders, conc `60`, cap `3`) | **42.62s** — `300/300` assigned, `0` failed, `0` dups, `0` over-cap |
-| Stress Test 4 — Location (`100` riders, 5s pings, ~2 min) | **116.53s** — `2,400/2,400` OK, `0` failed, `p95=171ms` |
-| Stress Test 5 — Sustained (5 min full delivery lifecycle) | **301.73s** — `9,225/9,225` reqs OK, `615/615` orders, `0` dups, `0` over-cap |
+| Capacity-2 Eval (`100` riders, cap `2`, `300` orders) | **17.12s** — `300/300` assigned, `297` delivered, max load `2`, `0` dups, `0` over-cap |
+| Worker `SIGKILL` Crash Recovery | **15 / 15** recovered & assigned, `0` lost, `0` dups, `0` over-cap |
+| Stress Test 1 — Normal (`200` orders, `100` riders, cap `2`) | **69.33s** — `4,400/4,400` OK, `200/200` assigned, `0` dups, `0` over-cap |
+| Stress Test 2 — Eval (`300` orders, `100` riders, cap `3`) | **40.46s** — `3,200/3,200` OK, `300/300` assigned, `0` dups, `0` over-cap |
+| Stress Test 3 — Burst (`300` orders, conc `60`, cap `3`) | **41.09s** — `3,300/3,300` OK, `300/300` assigned, `0` dups, `0` over-cap |
+| Stress Test 4 — Location (`100` riders, 5s pings, ~2 min) | **116.24s** — `2,400/2,400` OK, `0` failed, `p95=118ms` |
+| Stress Test 5 — Sustained (5 min full delivery lifecycle) | **302.14s** — `9,675/9,675` OK, `645/645` orders, `0` dups, `0` over-cap |
 
 Additional QA commands:
 ```bash
-npm run test:qa         # 11-file QA suite
+npm run test:qa         # 12-file QA suite
 npm run test:integrity  # 10-point DB & BullMQ integrity checker
 npm run test:stress     # Configurable stress workloads (normal, eval, burst, location, sustained)
 ```
