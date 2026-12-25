@@ -74,6 +74,16 @@ export const openApiDocument = {
     { name: 'Evaluation' },
   ],
   paths: {
+    '/': {
+      get: {
+        tags: ['System'],
+        summary: 'API landing endpoint (redirects browsers to /docs)',
+        responses: {
+          200: { description: 'Service metadata JSON for non-HTML clients' },
+          302: { description: 'Redirect to Swagger UI at /docs for browser clients' },
+        },
+      },
+    },
     '/health': {
       get: {
         tags: ['System'],

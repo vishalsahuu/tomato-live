@@ -16,6 +16,13 @@ export function createApp(options = { evalHook: env.EVAL_HOOK_ENABLED }) {
   app.use(pinoHttp({ logger }));
   app.use(helmet());
   app.use(cors({ origin: env.CORS_ORIGIN ? env.CORS_ORIGIN.split(',') : false }));
+  app.get('/', (req, res) => {
+    if (req.accepts('html')) {
+      res.redirect(302, '/docs');
+      return;
+    }
+    res.json({ service: 'Tomato Live API', status: 'ok', docs: '/docs', health: '/health', dispatchStatus: '/api/dispatch/status' });
+  });
   app.get('/health', health);
   app.use('/docs', docsRouter());
   // Must precede express.json: the HMAC covers the exact bytes received.
